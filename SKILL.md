@@ -1,0 +1,555 @@
+---
+name: shopify-hydrogen
+description: >
+  Senior-level expert guidance for building production Shopify Hydrogen storefronts.
+  Use this skill whenever the user is working on a Hydrogen project — including
+  scaffolding, architecture decisions, routing, Storefront API queries, cart/checkout,
+  caching strategies, SEO, security (CSP/middleware), performance optimization,
+  TypeScript best practices, testing, and deployment. Trigger for ALL deployment
+  targets: Oxygen (native), Vercel, Netlify, Cloudflare Workers/Pages, Fly.io, Docker,
+  or any custom Node.js/Express server. Also trigger when the user mentions headless
+  Shopify, Hydrogen components, the Storefront API, Customer Account API, Shopify Markets,
+  or metaobjects. Use for migrations from Remix-era Hydrogen to React Router v7 architecture.
+  When in doubt, trigger this skill — it covers the full Hydrogen developer lifecycle.
+---
+
+# Shopify Hydrogen — Senior Developer Skill
+
+## Stack Overview (2025–2026)
+
+| Layer | Technology |
+|---|---|
+| Framework | React Router v7 (replaces Remix) |
+| Hydrogen pkg | `@shopify/hydrogen` |
+| Build tool | Vite 5+ |
+| Default hosting | Oxygen (Cloudflare Workers edge, included with Shopify plans) |
+| Self-hosting | Vercel, Netlify Edge, Cloudflare Workers/Pages, Fly.io, Node/Express |
+| Styling | Tailwind CSS v4 (default in new scaffolds) |
+| Local dev server | `@shopify/mini-oxygen` (Miniflare v3 / workerd runtime) |
+| Storefront API | GraphQL — target `2025-07` or latest stable |
+| Customer Account API | OAuth-based, replaces deprecated Multipass patterns |
+| Type safety | Auto-generated route types via `+types/` (RR v7), Storefront codegen |
+
+Hydrogen apps are **React Router v7 apps** pre-wired for Shopify. Always think in React Router terms: loaders, actions, nested routes, streaming SSR, and deferred data. The `@shopify/hydrogen` package layers on top — it is NOT a replacement framework.
+
+---
+
+## Quick Setup
+
+```bash
+# Scaffold a new project (interactive)
+npm create @shopify/hydrogen@latest
+
+# Or via Shopify CLI
+shopify hydrogen init
+
+# Upgrade existing project (handles adapter changes, import renames, etc.)
+npx shopify hydrogen upgrade
+
+# Local dev — uses mini-oxygen (workerd runtime, mirrors Oxygen)
+shopify hydrogen dev
+
+# Codegen — regenerate TypeScript types after any GraphQL query change
+shopify hydrogen codegen
+```
+
+**Required environment variables:**
+```env
+PUBLIC_STORE_DOMAIN=your-store.myshopify.com
+PUBLIC_STOREFRONT_API_TOKEN=...        # public, safe to expose in client bundles
+PRIVATE_STOREFRONT_API_TOKEN=...       # server-only; higher rate limits
+SESSION_SECRET=...                     # 32+ random bytes
+
+# Customer Account API (optional — for authenticated flows)
+PUBLIC_CUSTOMER_ACCOUNT_API_CLIENT_ID=...
+PUBLIC_CUSTOMER_ACCOUNT_API_URL=...
+
+# Checkout domain (if using custom checkout)
+PUBLIC_CHECKOUT_DOMAIN=checkout.your-store.com
+```
+
+> **Token strategy:** Use `PRIVATE_STOREFRONT_API_TOKEN` for all server-side loader queries (higher rate limits, no CORS exposure). Use `PUBLIC_STOREFRONT_API_TOKEN` only when you genuinely need client-side storefront access (rare).
+
+---
+
+## Project Structure
+
+```
+app/
+├── assets/               # Static assets (imported in components, hashed by Vite)
+├── components/           # Shared React components
+│   ├── layout/           # Header, Footer, Drawer
+│   └── ui/               # ProductCard, Badge, Skeleton, etc.
+├── graphql/              # .graphql files — loaded by codegen
+├── lib/
+│   ├── session.server.ts # AppSession class (cookie session)
+│   ├── context.ts        # HydrogenContext type extension
+│   ├── i18n.ts           # Locale detection helpers
+│   └── utils.ts          # Shared pure utilities
+├── routes/
+│   ├── _index.tsx                     # /
+│   ├── products.$handle.tsx           # /products/:handle
+│   ├── collections.$handle.tsx        # /collections/:handle
+│   ├── cart.tsx                       # /cart (action handler)
+│   ├── account.tsx                    # /account (protected)
+│   ├── ($locale)._index.tsx           # /:locale? (Markets)
+│   ├── api.predictive-search.tsx      # Resource route
+│   └── [sitemap.xml].tsx              # Special file route
+├── entry.client.tsx      # Browser hydration entry
+├── entry.server.tsx      # SSR entry (swap for self-hosting targets)
+└── root.tsx              # Root layout, global loaders
+server.js                 # Oxygen entry — createHydrogenContext
+vite.config.ts            # Vite config + hydrogen() plugin
+storefrontapi.generated.d.ts   # Auto-generated (do not edit)
+env.d.ts                  # Env var types + HydrogenContext augmentation
+```
+
+---
+
+## Data Fetching
+
+Hydrogen injects a typed `storefront` client into every loader/action via `context`. Always prefer loaders over client-side fetching.
+
+```tsx
+// app/routes/products.$handle.tsx
+import type { Route } from './+types/products.$handle'; // auto-generated by RR v7
+
+export async function loader({ params, context, request }: Route.LoaderArgs) {
+  const { storefront } = context;
+  const { language, country } = storefront.i18n;
+
+  const { product } = await storefront.query(PRODUCT_QUERY, {
+    variables: {
+      handle: params.handle!,
+      country,
+      language,
+      selectedOptions: getSelectedProductOptions(request),
+    },
+    cache: storefront.CacheShort(),
+  });
+
+  if (!product?.id) {
+    throw new Response(null, { status: 404 });
+  }
+
+  return { product, selectedVariant: product.selectedVariant };
+}
+
+export default function ProductPage({ loaderData }: Route.ComponentProps) {
+  const { product } = loaderData;
+  // ...
+}
+```
+
+**Helper: parse selected options from URL search params**
+```ts
+// app/lib/utils.ts
+import type { SelectedOptionInput } from '@shopify/hydrogen/storefront-api-types';
+
+export function getSelectedProductOptions(request: Request): SelectedOptionInput[] {
+  const searchParams = new URL(request.url).searchParams;
+  const result: SelectedOptionInput[] = [];
+  searchParams.forEach((value, name) => {
+    if (!['q', 'page', 'sort', 'filter'].includes(name)) {
+      result.push({ name, value });
+    }
+  });
+  return result;
+}
+```
+
+---
+
+## Caching Strategy
+
+Hydrogen's cache wraps the standard Web Cache API. Use it on every public loader — it is the single biggest performance lever you have.
+
+```tsx
+// Available on storefront client
+storefront.CacheShort()    // ~1 min TTL, swr ~9 min
+storefront.CacheLong()     // ~1 hr TTL, swr ~23 hr
+storefront.CacheNone()     // bypass (cart, account)
+storefront.CacheCustom({   // full control
+  mode: 'public',
+  maxAge: 60 * 60 * 2,
+  staleWhileRevalidate: 60 * 60 * 12,
+})
+```
+
+**Cache decision matrix:**
+
+| Page / Data | Strategy | Rationale |
+|---|---|---|
+| Homepage hero | `CacheLong()` | Rarely changes, maximum edge hits |
+| Collection PLP | `CacheLong()` | Stable; revalidated on stale |
+| Product PDP | `CacheShort()` | Inventory/price changes frequently |
+| Search results | `CacheShort()` | Near-real-time relevance matters |
+| Predictive search | `CacheNone()` | Per-keypress, tiny payloads |
+| Cart | `CacheNone()` | Always personalized |
+| Account / Orders | `CacheNone()` | Authenticated, private |
+| Metaobjects / CMS | `CacheLong()` | Content rarely updates |
+
+> **Self-hosting cache note:** Oxygen's cache is automatic. When self-hosting, you need to provide a custom cache implementation (Redis, Upstash, Netlify Cache API, Cloudflare KV). See the deployment reference files.
+
+---
+
+## Streaming & Deferred Data
+
+Use `defer()` to stream non-critical data without blocking the initial response. Crucial for LCP on product pages.
+
+```tsx
+import { defer } from 'react-router';
+import { Await } from 'react-router';
+import { Suspense } from 'react';
+
+export async function loader({ params, context }: Route.LoaderArgs) {
+  // Critical: awaited before first byte is sent
+  const { product } = await context.storefront.query(PRODUCT_QUERY, {
+    variables: { handle: params.handle! },
+    cache: context.storefront.CacheShort(),
+  });
+
+  // Deferred: streams in after shell renders (non-blocking)
+  const recommendations = context.storefront.query(RECOMMENDATIONS_QUERY, {
+    variables: { productId: product.id },
+  });
+
+  return defer({ product, recommendations });
+}
+
+export default function Product({ loaderData }: Route.ComponentProps) {
+  const { product, recommendations } = loaderData;
+  return (
+    <>
+      <ProductMain product={product} />
+      <Suspense fallback={<ProductRecommendationsSkeleton />}>
+        <Await resolve={recommendations}>
+          {(data) => <ProductRecommendations products={data.productRecommendations} />}
+        </Await>
+      </Suspense>
+    </>
+  );
+}
+```
+
+---
+
+## Cart Architecture
+
+Use the built-in cart handler — never build cart state from scratch.
+
+**server.js — wire up cart:**
+```js
+import { createHydrogenContext } from '@shopify/hydrogen';
+import { AppSession } from '~/lib/session.server';
+
+export default {
+  async fetch(request, env, executionContext) {
+    const hydrogenContext = createHydrogenContext({
+      env,
+      request,
+      cache,
+      waitUntil: executionContext.waitUntil.bind(executionContext),
+      session: AppSession.init(request, [env.SESSION_SECRET]),
+      i18n: getLocaleFromRequest(request),
+      cart: { queryFragment: CART_QUERY_FRAGMENT },
+    });
+    const handleRequest = createRequestHandler(build);
+    return handleRequest(request, hydrogenContext);
+  },
+};
+```
+
+**root.tsx — defer cart for non-blocking layout:**
+```tsx
+export async function loader({ context }: Route.LoaderArgs) {
+  return defer({
+    cart: context.cart.get(),          // deferred Promise — doesn't block HTML
+    isLoggedIn: context.customerAccount.isLoggedIn(),
+    publicStoreDomain: context.env.PUBLIC_STORE_DOMAIN,
+  });
+}
+```
+
+See `references/cart-patterns.md` for full mutation patterns (add/update/remove/discount codes).
+
+---
+
+## SEO
+
+```tsx
+import { getSeoMeta } from '@shopify/hydrogen';
+
+export const meta: Route.MetaFunction = ({ data, matches }) => {
+  return getSeoMeta({
+    title: data?.product?.seo?.title ?? data?.product?.title,
+    description: data?.product?.seo?.description ?? data?.product?.description,
+    media: data?.product?.images?.nodes?.[0],
+    url: data?.url,
+  });
+};
+```
+
+**SEO checklist:**
+- Every route exports `meta` — no exceptions
+- `<Pagination>` handles `rel="prev"` / `rel="next"` automatically
+- Generate `sitemap.xml` as a resource route
+- Add `<link rel="preconnect" href="https://cdn.shopify.com">` in root
+- Product JSON-LD structured data in route meta
+- Verify crawlability on Oxygen preview URL — not localhost
+
+---
+
+## Security — Content Security Policy
+
+Always implement CSP in production.
+
+```tsx
+// entry.server.tsx
+import { createContentSecurityPolicy } from '@shopify/hydrogen';
+
+export default async function handleRequest(request, responseStatusCode, responseHeaders, routerContext) {
+  const { nonce, header, NonceProvider } = createContentSecurityPolicy({
+    shop: {
+      checkoutDomain: process.env.PUBLIC_CHECKOUT_DOMAIN,
+      storeDomain: process.env.PUBLIC_STORE_DOMAIN,
+    },
+    scriptSrc: ["'self'", 'https://cdn.shopify.com'],
+    connectSrc: ["'self'", 'https://monorail-edge.shopifysvc.com'],
+  });
+
+  const body = await renderToReadableStream(
+    <NonceProvider>
+      <ServerRouter context={routerContext} url={request.url} nonce={nonce} />
+    </NonceProvider>,
+    { nonce }
+  );
+
+  responseHeaders.set('Content-Security-Policy', header);
+  return new Response(body, { status: responseStatusCode, headers: responseHeaders });
+}
+```
+
+---
+
+## TypeScript Best Practices
+
+```ts
+// env.d.ts — augment the Hydrogen context type
+import type { HydrogenContext } from '@shopify/hydrogen';
+import type { AppSession } from '~/lib/session.server';
+
+declare module '@shopify/remix-oxygen' {
+  export interface AppLoadContext extends HydrogenContext {
+    session: AppSession;
+  }
+}
+```
+
+```ts
+// Use auto-generated route types — never write manual loader return types
+import type { Route } from './+types/products.$handle';
+
+// GOOD — types fully inferred
+export async function loader({ params, context }: Route.LoaderArgs) {}
+export default function ({ loaderData }: Route.ComponentProps) {}
+```
+
+Enable ESLint rules to catch async mistakes:
+```json
+// .eslintrc.cjs
+"rules": {
+  "@typescript-eslint/no-floating-promises": "error",
+  "@typescript-eslint/no-misused-promises": "error"
+}
+```
+
+---
+
+## Error Handling
+
+```tsx
+// Route-level 404
+export async function loader({ params, context }: Route.LoaderArgs) {
+  const { product } = await context.storefront.query(PRODUCT_QUERY, {
+    variables: { handle: params.handle! },
+  });
+  if (!product) throw new Response(null, { status: 404 });
+  return { product };
+}
+
+// app/root.tsx — global error boundary
+export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
+  const isRouteError = isRouteErrorResponse(error);
+  if (isRouteError && error.status === 404) {
+    return <NotFound />;
+  }
+  console.error(error); // send to Sentry/Datadog here
+  return <GenericError />;
+}
+```
+
+---
+
+## Internationalization (Shopify Markets)
+
+```ts
+// app/lib/i18n.ts
+export interface I18nLocale extends I18nBase {
+  pathPrefix: string;
+}
+
+export function getLocaleFromRequest(request: Request): I18nLocale {
+  const url = new URL(request.url);
+  const firstSegment = url.pathname.split('/')[1];
+  const LOCALES: Record<string, I18nLocale> = {
+    'en-us': { language: 'EN', country: 'US', pathPrefix: '/en-us' },
+    'fr-fr': { language: 'FR', country: 'FR', pathPrefix: '/fr-fr' },
+  };
+  return LOCALES[firstSegment] ?? { language: 'EN', country: 'US', pathPrefix: '' };
+}
+```
+
+Always use `@inContext` directive for currency/language-aware queries:
+```graphql
+query Product($handle: String!, $country: CountryCode, $language: LanguageCode)
+  @inContext(country: $country, language: $language) {
+  product(handle: $handle) {
+    priceRange { minVariantPrice { amount currencyCode } }
+  }
+}
+```
+
+---
+
+## Customer Account API
+
+```tsx
+// Protected route — app/routes/account.tsx
+export async function loader({ context }: Route.LoaderArgs) {
+  await context.customerAccount.handleAuthStatus(); // redirects to login if needed
+  const { data } = await context.customerAccount.query(CUSTOMER_QUERY);
+  return { customer: data.customer };
+}
+
+export async function action({ request, context }: Route.ActionArgs) {
+  if (request.method === 'POST') return context.customerAccount.logout();
+}
+```
+
+---
+
+## Analytics & Pixels
+
+```tsx
+// root.tsx — Shopify Analytics provider
+import { Analytics } from '@shopify/hydrogen';
+
+export default function Root({ loaderData }: Route.ComponentProps) {
+  return (
+    <html>
+      <body>
+        <Analytics.Provider cart={loaderData.cart} shop={loaderData.shop} consent={loaderData.consent}>
+          <Outlet />
+        </Analytics.Provider>
+      </body>
+    </html>
+  );
+}
+```
+
+---
+
+## Key Built-in Components
+
+| Component | Use case |
+|---|---|
+| `<Image>` | Shopify CDN images — auto srcset, lazy loading, aspect ratio |
+| `<Money>` | Price display — respects i18n locale, handles compare-at |
+| `<CartForm>` | Form wrapper for all cart mutations |
+| `<Pagination>` | Cursor-based collections — SEO-friendly prev/next |
+| `<VariantSelector>` | Product options — drives URL state for selected variant |
+| `<Analytics.PageView>` | Shopify analytics events on navigation |
+| `<ShopPayButton>` | Shop Pay accelerated checkout |
+
+```tsx
+// Always specify sizes for correct srcset generation
+<Image
+  data={product.images.nodes[0]}
+  aspectRatio="1/1"
+  sizes="(min-width: 1024px) 33vw, (min-width: 768px) 50vw, 100vw"
+/>
+
+// Compare-at price (sale badge pattern)
+{variant.compareAtPrice && <s><Money data={variant.compareAtPrice} /></s>}
+```
+
+---
+
+## Performance Checklist
+
+- Use `<Image>` for every product/collection image (CDN + srcset)
+- Apply `CacheLong()` on all non-personalized public loaders
+- Defer non-critical data with `defer()` + `<Suspense>`
+- Use `PRIVATE_STOREFRONT_API_TOKEN` server-side for higher rate limits
+- Never use `useEffect` + `fetch` — use loaders/actions for all data
+- Add `<link rel="preconnect" href="https://cdn.shopify.com">` in root
+- Code-split heavy client components with `React.lazy()` + `<Suspense>`
+- Run Lighthouse on Oxygen preview URL — not localhost
+
+---
+
+## Deployment Overview
+
+| Platform | Runtime | Cache | When to use |
+|---|---|---|---|
+| **Oxygen** | Workers (edge) | Built-in | Default — free with Shopify plan |
+| **Cloudflare Workers/Pages** | Workers (edge) | KV / Cache API | Need CF-specific features |
+| **Vercel** | Edge / Serverless | Upstash Redis / ISR | Existing Vercel infra |
+| **Netlify** | Netlify Edge | Netlify Cache API | Existing Netlify infra |
+| **Fly.io / Docker** | Node.js | Redis / custom | Full Node.js APIs needed |
+| **Custom Express** | Node.js | Redis / custom | Internal platform, monorepo |
+
+For detailed, step-by-step setup for each platform, read the deployment reference files:
+
+- `references/deployment-oxygen.md` — Oxygen CI/CD, preview URLs, environment vars
+- `references/deployment-cloudflare.md` — Cloudflare Workers & Pages
+- `references/deployment-vercel.md` — Vercel Edge Functions + cache adapter
+- `references/deployment-netlify.md` — Netlify Edge Functions
+- `references/deployment-nodejs.md` — Node.js / Express / Fly.io / Docker
+
+---
+
+## Debugging
+
+```bash
+shopify hydrogen dev --debug          # local dev with edge runtime debug output
+shopify hydrogen preview              # preview Oxygen build locally
+shopify hydrogen codegen              # regenerate GraphQL types
+npx shopify hydrogen upgrade --dry-run  # see pending upgrades
+```
+
+**Common errors:**
+
+| Error | Fix |
+|---|---|
+| `context.storefront is undefined` | `createHydrogenContext` must run before `createRequestHandler` in server.js |
+| `json is not a function` | Replace `json(data)` with `return data` or `Response.json(data)` |
+| TS errors in `storefrontapi.generated.d.ts` | Re-run `shopify hydrogen codegen` |
+| Missing env vars at runtime | On Oxygen: set in Shopify Admin → Hydrogen → Environment Variables |
+| `process.env` undefined on Oxygen | Use `context.env` — Oxygen is not Node.js |
+| Cache not working on self-host | Provide a custom cache implementation to `createHydrogenContext` |
+| CORS errors on Storefront API | Move fetch to a server-side loader — never call Storefront API from browser |
+
+---
+
+## Reference Files
+
+- `references/storefront-api-patterns.md` — GraphQL patterns (PDP, PLP, search, metaobjects, sitemap)
+- `references/cart-patterns.md` — Cart add / update / remove / discount flows
+- `references/react-router-v7-migration.md` — Migrating from Remix-era Hydrogen
+- `references/deployment-oxygen.md` — Oxygen CI/CD, preview URLs, env vars
+- `references/deployment-cloudflare.md` — Cloudflare Workers & Pages self-hosting
+- `references/deployment-vercel.md` — Vercel deployment with cache adapter
+- `references/deployment-netlify.md` — Netlify Edge Functions deployment
+- `references/deployment-nodejs.md` — Node.js / Express / Fly.io / Docker
